@@ -151,11 +151,18 @@ export const playChime = () => {
   }
 };
 
-export const announce = (code, consultorio) => {
+export const announce = (code, consultorio, name) => {
   if (!enabled) return;
   playChime();
   const room = String(consultorio)
     .replace(/\s*-\s*/g, ", ")
     .replace(/\d+/g, (m) => numberWords(parseInt(m, 10)));
-  speak(`Atención. Turno ${spellCode(code)}. Diríjase al ${room}.`);
+  const person = name && String(name).trim() ? String(name).trim() : null;
+  if (person) {
+    speak(`Atención. Es el turno de ${person}. Diríjase al ${room}.`);
+  } else {
+    speak(
+      `Atención. Es el turno del paciente ${spellCode(code)}. Diríjase al ${room}.`,
+    );
+  }
 };

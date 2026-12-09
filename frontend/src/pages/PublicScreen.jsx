@@ -87,6 +87,7 @@ export default function PublicScreen() {
       </header>
 
       <main className="mx-auto max-w-7xl space-y-10 px-8 py-10">
+        {/* En atención */}
         <section>
           <div className="mb-4 flex items-center gap-3">
             <Volume2 size={18} className="text-teal-300" />
@@ -111,17 +112,20 @@ export default function PublicScreen() {
                   <p className="text-xs font-semibold uppercase tracking-widest text-slate-400">
                     {att.consultorio}
                   </p>
-                  <div className="mt-3 flex items-center gap-4">
-                    <p className="font-ticket text-6xl font-extrabold tabular-nums">
-                      {att.patient_code}
+                  <div className="mt-3 flex items-start gap-3">
+                    <p className="text-3xl font-extrabold leading-tight tracking-tight text-white md:text-4xl">
+                      {att.patient_name}
                     </p>
-                    <span className="relative flex h-3 w-3">
+                    <span className="relative mt-2 flex h-3 w-3 shrink-0">
                       <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-teal-400 opacity-75" />
                       <span className="relative inline-flex h-3 w-3 rounded-full bg-teal-400" />
                     </span>
                   </div>
-                  <p className="mt-2 text-lg font-semibold text-teal-200">
-                    {att.patient_name}
+                  <p className="mt-3 font-ticket text-sm text-slate-400">
+                    DNI / Código:{" "}
+                    <span className="text-lg font-bold text-teal-300">
+                      {att.patient_code}
+                    </span>
                   </p>
                 </div>
               ))}
@@ -129,6 +133,7 @@ export default function PublicScreen() {
           )}
         </section>
 
+        {/* Próximos en cola */}
         <section>
           <div className="mb-4 flex items-center gap-3">
             <Users size={18} className="text-teal-300" />
@@ -160,8 +165,13 @@ export default function PublicScreen() {
                     {String(i + 1).padStart(2, "0")}
                   </div>
                   <div className="col-span-4">
-                    <p className="font-ticket text-xl font-bold">{p.code}</p>
-                    <p className="text-sm text-slate-300">{p.full_name}</p>
+                    <p className="text-lg font-bold leading-tight text-white">
+                      {p.full_name}
+                    </p>
+                    <p className="font-ticket text-xs text-slate-400">
+                      DNI / Código:{" "}
+                      <span className="font-bold text-teal-300">{p.code}</span>
+                    </p>
                   </div>
                   <div className="col-span-3 text-sm text-slate-400">
                     {p.specialty || "—"}

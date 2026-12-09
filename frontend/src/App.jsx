@@ -45,7 +45,9 @@ function App() {
         const prev = prevCalledRef.current;
         const fresh = atts.filter((a) => !prev.includes(a.attention_id));
         prevCalledRef.current = atts.map((a) => a.attention_id);
-        fresh.forEach((a) => announce(a.patient_code, a.consultorio));
+        fresh.forEach((a) =>
+          announce(a.patient_code, a.consultorio, a.patient_name),
+        );
       } catch (e) {
         /* silencioso */
       }
