@@ -1,4 +1,4 @@
-import { useState, useEffect } from "react";
+import { useState, useEffect, useMemo, useCallback } from "react";
 import {
   getQueue,
   createPatient,
@@ -12,7 +12,19 @@ import {
 } from "../services/api";
 import TriageBadge from "../components/TriageBadge";
 import StatusChip from "../components/StatusChip";
+import FieldError from "../components/FieldError";
 import { TRIAGE_META } from "../utils/triage";
+import {
+  LIMITS,
+  CODE_HINT,
+  PATIENT_SANITIZERS,
+  TRIAGE_SANITIZERS,
+  validatePatientForm,
+  validateTriageForm,
+  buildPatientPayload,
+  buildTriagePayload,
+  mapApiErrors,
+} from "../utils/validation";
 import {
   UserPlus,
   ClipboardList,
@@ -46,9 +58,20 @@ const emptyTriage = {
   respiratory_rate: "",
 };
 
+const PATIENT_FIELDS = ["code", "full_name", "age", "specialty", "reason"];
+const TRIAGE_FIELDS = [
+  "patient",
+  "level",
+  "blood_pressure",
+  "pulse",
+  "temperature",
+  "respiratory_rate",
+];
+
 const initials = (name) =>
-  name
+  (name || "")
     .split(" ")
+    .filter(Boolean)
     .slice(0, 2)
     .map((w) => w[0])
     .join("")
@@ -57,6 +80,10 @@ const initials = (name) =>
 const waitColor = (min) =>
   min < 15 ? "#10b981" : min < 30 ? "#f59e0b" : "#f43f5e";
 
+/** Marca todos los campos de un formulario como "tocados" (al enviar). */
+const touchAll = (fields) =>
+  Object.fromEntries(fields.map((field) => [field, true]));
+
 export default function NursingPanel() {
   const [queue, setQueue] = useState([]);
   const [specialties, setSpecialties] = useState([]);
@@ -64,6 +91,10 @@ export default function NursingPanel() {
   const [called, setCalled] = useState([]);
   const [patientForm, setPatientForm] = useState(emptyPatient);
   const [triageForm, setTriageForm] = useState(emptyTriage);
+  const [patientTouched, setPatientTouched] = useState({});
+  const [triageTouched, setTriageTouched] = useState({});
+  const [patientApiErrors, setPatientApiErrors] = useState({});
+  const [triageApiErrors, setTriageApiErrors] = useState({});
   const [toast, setToast] = useState(null);
 
   const notify = (type, msg) => {
@@ -94,43 +125,148 @@ export default function NursingPanel() {
     return () => clearInterval(i);
   }, []);
 
+  /* ----------------------------------------------------------------- */
+  /* Validación                                                        */
+  /* ----------------------------------------------------------------- */
+
+  const specialtyIds = useMemo(
+    () => specialties.map((s) => s.id),
+    [specialties],
+  );
+
+  const pendingTriage = useMemo(
+    () => queue.filter((p) => p.status === "WAITING_TRIAGE"),
+    [queue],
+  );
+
+  const patientIds = useMemo(
+    () => pendingTriage.map((p) => p.id),
+    [pendingTriage],
+  );
+
+  // Errores locales (reglas de validation.js) + errores devueltos por la API.
+  const patientErrors = useMemo(
+    () => ({
+      ...validatePatientForm(patientForm, { specialtyIds }),
+      ...patientApiErrors,
+    }),
+    [patientForm, specialtyIds, patientApiErrors],
+  );
+
+  const triageErrors = useMemo(
+    () => ({
+      ...validateTriageForm(triageForm, { patientIds }),
+      ...triageApiErrors,
+    }),
+    [triageForm, patientIds, triageApiErrors],
+  );
+
+  const patientHasErrors = Object.keys(patientErrors).length > 0;
+  const triageHasErrors = Object.keys(triageErrors).length > 0;
+
+  const setPatientField = useCallback((field, rawValue) => {
+    const sanitize = PATIENT_SANITIZERS[field];
+    const value = sanitize ? sanitize(rawValue) : rawValue;
+    setPatientForm((prev) => ({ ...prev, [field]: value }));
+    // El error del backend deja de aplicar en cuanto el usuario corrige.
+    setPatientApiErrors((prev) =>
+      field in prev
+        ? Object.fromEntries(
+            Object.entries(prev).filter(([key]) => key !== field),
+          )
+        : prev,
+    );
+  }, []);
+
+  const setTriageField = useCallback((field, rawValue) => {
+    const sanitize = TRIAGE_SANITIZERS[field];
+    const value = sanitize ? sanitize(rawValue) : rawValue;
+    setTriageForm((prev) => ({ ...prev, [field]: value }));
+    setTriageApiErrors((prev) =>
+      field in prev
+        ? Object.fromEntries(
+            Object.entries(prev).filter(([key]) => key !== field),
+          )
+        : prev,
+    );
+  }, []);
+
+  const touchPatient = (field) =>
+    setPatientTouched((prev) => ({ ...prev, [field]: true }));
+  const touchTriage = (field) =>
+    setTriageTouched((prev) => ({ ...prev, [field]: true }));
+
+  // Un error solo se muestra si el campo ya fue tocado o si se intentó enviar.
+  const patientErrorOf = (field) =>
+    patientTouched[field] ? patientErrors[field] : undefined;
+  const triageErrorOf = (field) =>
+    triageTouched[field] ? triageErrors[field] : undefined;
+
+  /* ----------------------------------------------------------------- */
+  /* Acciones                                                          */
+  /* ----------------------------------------------------------------- */
+
   const handleCreatePatient = async (e) => {
     e.preventDefault();
+    setPatientTouched(touchAll(PATIENT_FIELDS));
+    const errors = validatePatientForm(patientForm, { specialtyIds });
+    if (Object.keys(errors).length > 0) {
+      return notify("error", "Revisa los campos marcados antes de registrar");
+    }
     try {
-      await createPatient({
-        ...patientForm,
-        age: parseInt(patientForm.age) || null,
-        specialty: patientForm.specialty || null,
-      });
+      await createPatient(buildPatientPayload(patientForm));
       notify(
         "success",
         `Paciente ${patientForm.code} registrado · pendiente de triaje`,
       );
       setPatientForm(emptyPatient);
+      setPatientTouched({});
+      setPatientApiErrors({});
       fetchData();
     } catch (err) {
+      const apiErrors = mapApiErrors(err?.response?.data);
+      const fieldErrors = Object.fromEntries(
+        Object.entries(apiErrors).filter(([f]) => PATIENT_FIELDS.includes(f)),
+      );
+      setPatientApiErrors(fieldErrors);
       notify(
         "error",
-        "Error al registrar: verifica que el código no esté repetido",
+        Object.values(apiErrors)[0] ||
+          "Error al registrar: verifica que el código no esté repetido",
       );
     }
   };
 
   const handleAssignTriage = async (e) => {
     e.preventDefault();
-    if (!triageForm.patient)
-      return notify("error", "Selecciona un paciente para evaluar");
+    setTriageTouched(touchAll(TRIAGE_FIELDS));
+    const errors = validateTriageForm(triageForm, { patientIds });
+    if (Object.keys(errors).length > 0) {
+      return notify(
+        "error",
+        errors.patient ||
+          errors.level ||
+          "Revisa los signos vitales antes de asignar el triaje",
+      );
+    }
     try {
-      const res = await createTriage(triageForm);
+      const res = await createTriage(buildTriagePayload(triageForm));
       const meta = TRIAGE_META[triageForm.level];
       notify(
         "success",
         `Triage ${meta.roman} asignado · puntaje de prioridad: ${res.data.priority_score}`,
       );
       setTriageForm(emptyTriage);
+      setTriageTouched({});
+      setTriageApiErrors({});
       fetchData();
     } catch (err) {
-      notify("error", "Error al asignar triaje");
+      const apiErrors = mapApiErrors(err?.response?.data);
+      const fieldErrors = Object.fromEntries(
+        Object.entries(apiErrors).filter(([f]) => TRIAGE_FIELDS.includes(f)),
+      );
+      setTriageApiErrors(fieldErrors);
+      notify("error", Object.values(apiErrors)[0] || "Error al asignar triaje");
     }
   };
 
@@ -171,17 +307,25 @@ export default function NursingPanel() {
   };
 
   const toggle = (field) =>
-    setPatientForm({ ...patientForm, [field]: !patientForm[field] });
+    setPatientForm((prev) => ({ ...prev, [field]: !prev[field] }));
 
-  const waitingTriage = queue.filter(
-    (p) => p.status === "WAITING_TRIAGE",
-  ).length;
+  const waitingTriage = pendingTriage.length;
   const inQueue = queue.filter((p) => p.status === "IN_QUEUE").length;
 
-  const inputClass =
-    "w-full rounded-lg border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none transition focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20";
+  const baseInputClass =
+    "w-full rounded-lg border bg-white px-3 py-2.5 text-sm outline-none transition";
+  const inputClass = (hasError) =>
+    `${baseInputClass} ${
+      hasError
+        ? "border-rose-400 focus:border-rose-500 focus:ring-2 focus:ring-rose-500/20"
+        : "border-slate-200 focus:border-teal-500 focus:ring-2 focus:ring-teal-500/20"
+    }`;
   const labelClass =
     "mb-1.5 block text-xs font-bold uppercase tracking-wide text-slate-500";
+  const submitClass = (disabled, enabledClass) =>
+    `w-full rounded-lg px-4 py-3 text-sm font-bold text-white transition ${
+      disabled ? "cursor-not-allowed bg-slate-300" : enabledClass
+    }`;
 
   const kpis = [
     {
@@ -207,6 +351,21 @@ export default function NursingPanel() {
       label: "En sistema",
       value: queue.length,
       box: "bg-teal-50 text-teal-600",
+    },
+  ];
+
+  const vitals = [
+    {
+      field: "blood_pressure",
+      placeholder: "PA mmHg · ej. 120/80",
+      inputMode: "numeric",
+    },
+    { field: "pulse", placeholder: "Pulso (bpm)", inputMode: "numeric" },
+    { field: "temperature", placeholder: "Temp. (°C)", inputMode: "decimal" },
+    {
+      field: "respiratory_rate",
+      placeholder: "Resp. (rpm)",
+      inputMode: "numeric",
     },
   ];
 
@@ -289,59 +448,86 @@ export default function NursingPanel() {
               </div>
             </div>
 
-            <form onSubmit={handleCreatePatient} className="space-y-4">
+            <form
+              onSubmit={handleCreatePatient}
+              noValidate
+              className="space-y-4"
+            >
               <div className="grid grid-cols-2 gap-3">
                 <div>
-                  <label className={labelClass}>Código / DNI</label>
+                  <label className={labelClass} htmlFor="patient-code">
+                    Código / DNI
+                  </label>
                   <input
-                    className={inputClass}
+                    id="patient-code"
+                    className={inputClass(patientErrorOf("code"))}
                     value={patientForm.code}
-                    onChange={(e) =>
-                      setPatientForm({ ...patientForm, code: e.target.value })
-                    }
-                    placeholder="P001"
-                    required
+                    onChange={(e) => setPatientField("code", e.target.value)}
+                    onBlur={() => touchPatient("code")}
+                    placeholder="P001 o 70123456"
+                    autoComplete="off"
+                    maxLength={LIMITS.CODE_MAX}
+                    aria-invalid={Boolean(patientErrorOf("code"))}
                   />
+                  <FieldError message={patientErrorOf("code")} />
+                  {!patientErrorOf("code") && (
+                    <p className="mt-1.5 text-[11px] leading-snug text-slate-400">
+                      {CODE_HINT}
+                    </p>
+                  )}
                 </div>
                 <div>
-                  <label className={labelClass}>Edad</label>
+                  <label className={labelClass} htmlFor="patient-age">
+                    Edad
+                  </label>
                   <input
-                    type="number"
-                    className={inputClass}
+                    id="patient-age"
+                    type="text"
+                    inputMode="numeric"
+                    className={inputClass(patientErrorOf("age"))}
                     value={patientForm.age}
-                    onChange={(e) =>
-                      setPatientForm({ ...patientForm, age: e.target.value })
-                    }
+                    onChange={(e) => setPatientField("age", e.target.value)}
+                    onBlur={() => touchPatient("age")}
                     placeholder="45"
+                    maxLength={3}
+                    aria-invalid={Boolean(patientErrorOf("age"))}
                   />
+                  <FieldError message={patientErrorOf("age")} />
+                  {!patientErrorOf("age") && (
+                    <p className="mt-1.5 text-[11px] leading-snug text-slate-400">
+                      Entre {LIMITS.AGE_MIN} y {LIMITS.AGE_MAX} años.
+                    </p>
+                  )}
                 </div>
               </div>
               <div>
-                <label className={labelClass}>Nombre completo</label>
+                <label className={labelClass} htmlFor="patient-name">
+                  Nombre completo
+                </label>
                 <input
-                  className={inputClass}
+                  id="patient-name"
+                  className={inputClass(patientErrorOf("full_name"))}
                   value={patientForm.full_name}
-                  onChange={(e) =>
-                    setPatientForm({
-                      ...patientForm,
-                      full_name: e.target.value,
-                    })
-                  }
+                  onChange={(e) => setPatientField("full_name", e.target.value)}
+                  onBlur={() => touchPatient("full_name")}
                   placeholder="María López Quispe"
-                  required
+                  autoComplete="off"
+                  maxLength={LIMITS.NAME_MAX}
+                  aria-invalid={Boolean(patientErrorOf("full_name"))}
                 />
+                <FieldError message={patientErrorOf("full_name")} />
               </div>
               <div>
-                <label className={labelClass}>Especialidad</label>
+                <label className={labelClass} htmlFor="patient-specialty">
+                  Especialidad
+                </label>
                 <select
-                  className={inputClass}
+                  id="patient-specialty"
+                  className={inputClass(patientErrorOf("specialty"))}
                   value={patientForm.specialty}
-                  onChange={(e) =>
-                    setPatientForm({
-                      ...patientForm,
-                      specialty: e.target.value,
-                    })
-                  }
+                  onChange={(e) => setPatientField("specialty", e.target.value)}
+                  onBlur={() => touchPatient("specialty")}
+                  aria-invalid={Boolean(patientErrorOf("specialty"))}
                 >
                   <option value="">Seleccionar…</option>
                   {specialties.map((s) => (
@@ -350,18 +536,28 @@ export default function NursingPanel() {
                     </option>
                   ))}
                 </select>
+                <FieldError message={patientErrorOf("specialty")} />
               </div>
               <div>
-                <label className={labelClass}>Motivo de consulta</label>
+                <label className={labelClass} htmlFor="patient-reason">
+                  Motivo de consulta
+                </label>
                 <input
-                  className={inputClass}
+                  id="patient-reason"
+                  className={inputClass(patientErrorOf("reason"))}
                   value={patientForm.reason}
-                  onChange={(e) =>
-                    setPatientForm({ ...patientForm, reason: e.target.value })
-                  }
+                  onChange={(e) => setPatientField("reason", e.target.value)}
+                  onBlur={() => touchPatient("reason")}
                   placeholder="Dificultad respiratoria"
-                  required
+                  maxLength={LIMITS.REASON_MAX}
+                  aria-invalid={Boolean(patientErrorOf("reason"))}
                 />
+                <FieldError message={patientErrorOf("reason")} />
+                {!patientErrorOf("reason") && (
+                  <p className="mt-1.5 text-right text-[11px] text-slate-400">
+                    {patientForm.reason.trim().length}/{LIMITS.REASON_MAX}
+                  </p>
+                )}
               </div>
               <div className="flex flex-wrap gap-2">
                 {[
@@ -385,10 +581,20 @@ export default function NursingPanel() {
               </div>
               <button
                 type="submit"
-                className="w-full rounded-lg bg-slate-900 px-4 py-3 text-sm font-bold text-white transition hover:bg-slate-700"
+                disabled={patientHasErrors}
+                className={submitClass(
+                  patientHasErrors,
+                  "bg-slate-900 hover:bg-slate-700",
+                )}
               >
                 Registrar paciente
               </button>
+              {patientHasErrors && (
+                <p className="text-center text-[11px] font-semibold text-slate-400">
+                  Completa correctamente los campos obligatorios para habilitar
+                  el registro.
+                </p>
+              )}
             </form>
           </section>
 
@@ -408,40 +614,44 @@ export default function NursingPanel() {
               </div>
             </div>
 
-            <form onSubmit={handleAssignTriage} className="space-y-4">
+            <form
+              onSubmit={handleAssignTriage}
+              noValidate
+              className="space-y-4"
+            >
               <div>
-                <label className={labelClass}>Paciente sin triaje</label>
+                <label className={labelClass} htmlFor="triage-patient">
+                  Paciente sin triaje
+                </label>
                 <select
-                  className={inputClass}
+                  id="triage-patient"
+                  className={inputClass(triageErrorOf("patient"))}
                   value={triageForm.patient}
-                  onChange={(e) =>
-                    setTriageForm({ ...triageForm, patient: e.target.value })
-                  }
+                  onChange={(e) => setTriageField("patient", e.target.value)}
+                  onBlur={() => touchTriage("patient")}
+                  aria-invalid={Boolean(triageErrorOf("patient"))}
                 >
                   <option value="">Seleccionar paciente…</option>
-                  {queue
-                    .filter((p) => p.status === "WAITING_TRIAGE")
-                    .map((p) => (
-                      <option key={p.id} value={p.id}>
-                        {p.code} · {p.full_name}
-                      </option>
-                    ))}
+                  {pendingTriage.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.code} · {p.full_name}
+                    </option>
+                  ))}
                 </select>
+                <FieldError message={triageErrorOf("patient")} />
               </div>
 
               <div>
                 <label className={labelClass}>Nivel de prioridad</label>
                 <div className="grid grid-cols-5 gap-2">
-                  {[1, 2, 3, 4, 5].map((lvl) => {
+                  {LIMITS.TRIAGE_LEVELS.map((lvl) => {
                     const meta = TRIAGE_META[lvl];
                     const active = triageForm.level === lvl;
                     return (
                       <button
                         type="button"
                         key={lvl}
-                        onClick={() =>
-                          setTriageForm({ ...triageForm, level: lvl })
-                        }
+                        onClick={() => setTriageField("level", lvl)}
                         className={`rounded-xl border px-1 py-3 text-center transition ${
                           active
                             ? `${meta.btn} text-white shadow-lg ring-2 ring-offset-2 ring-slate-300`
@@ -462,61 +672,50 @@ export default function NursingPanel() {
                     );
                   })}
                 </div>
+                <FieldError message={triageErrorOf("level")} />
               </div>
 
               <div>
-                <label className={labelClass}>Signos vitales</label>
-                <div className="grid grid-cols-2 gap-3">
-                  <input
-                    className={inputClass}
-                    placeholder="PA (mmHg)"
-                    value={triageForm.blood_pressure}
-                    onChange={(e) =>
-                      setTriageForm({
-                        ...triageForm,
-                        blood_pressure: e.target.value,
-                      })
-                    }
-                  />
-                  <input
-                    className={inputClass}
-                    placeholder="Pulso (bpm)"
-                    value={triageForm.pulse}
-                    onChange={(e) =>
-                      setTriageForm({ ...triageForm, pulse: e.target.value })
-                    }
-                  />
-                  <input
-                    className={inputClass}
-                    placeholder="Temp. (°C)"
-                    value={triageForm.temperature}
-                    onChange={(e) =>
-                      setTriageForm({
-                        ...triageForm,
-                        temperature: e.target.value,
-                      })
-                    }
-                  />
-                  <input
-                    className={inputClass}
-                    placeholder="Resp. (rpm)"
-                    value={triageForm.respiratory_rate}
-                    onChange={(e) =>
-                      setTriageForm({
-                        ...triageForm,
-                        respiratory_rate: e.target.value,
-                      })
-                    }
-                  />
+                <label className={labelClass}>
+                  Signos vitales{" "}
+                  <span className="font-semibold normal-case tracking-normal text-slate-400">
+                    (opcionales · se validan los rangos)
+                  </span>
+                </label>
+                <div className="grid grid-cols-2 items-start gap-3">
+                  {vitals.map((v) => (
+                    <div key={v.field}>
+                      <input
+                        className={inputClass(triageErrorOf(v.field))}
+                        placeholder={v.placeholder}
+                        inputMode={v.inputMode}
+                        value={triageForm[v.field]}
+                        onChange={(e) => setTriageField(v.field, e.target.value)}
+                        onBlur={() => touchTriage(v.field)}
+                        aria-invalid={Boolean(triageErrorOf(v.field))}
+                      />
+                      <FieldError message={triageErrorOf(v.field)} />
+                    </div>
+                  ))}
                 </div>
               </div>
 
               <button
                 type="submit"
-                className="w-full rounded-lg bg-teal-600 px-4 py-3 text-sm font-bold text-white transition hover:bg-teal-500"
+                disabled={triageHasErrors}
+                className={submitClass(
+                  triageHasErrors,
+                  "bg-teal-600 hover:bg-teal-500",
+                )}
               >
                 Asignar triaje y reordenar cola
               </button>
+              {triageHasErrors && (
+                <p className="text-center text-[11px] font-semibold text-slate-400">
+                  Selecciona un paciente y corrige los signos vitales fuera de
+                  rango.
+                </p>
+              )}
             </form>
           </section>
 
